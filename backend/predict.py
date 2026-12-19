@@ -1,118 +1,142 @@
 from __future__ import annotations
 
 import json
-import numpy as np
-import pandas as pd
-import requests
+import math
+from typing import Any
+from urllib.error import URLError
+from urllib.request import urlopen
 
-PANEL_SPECS: dict[str, dict[str, float]] = {
-    "N-Type TOPCon": {"temp_coeff": -0.0030, "base_pr": 0.83},
-    "Mono PERC": {"temp_coeff": -0.0038, "base_pr": 0.80},
-    "Bifacial": {"temp_coeff": -0.0032, "base_pr": 0.85},
+MONTH_KEYS: tuple[str, ...] = (
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+)
+
+DEFAULT_MONTHLY_GHI_KWH_M2: dict[str, float] = {
+    "JAN": 115.0, "FEB": 135.0, "MAR": 170.0, "APR": 195.0,
+    "MAY": 215.0, "JUN": 210.0, "JUL": 185.0, "AUG": 175.0,
+    "SEP": 165.0, "OCT": 150.0, "NOV": 125.0, "DEC": 110.0,
 }
 
-MONTH_NAMES: list[str] = [
-    "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December",
-]
+PANEL_WATTAGE_MAP: dict[str, float] = {
+    "585w": 585.0,
+    "n-type 585w": 585.0,
+    "topcon 585w": 585.0,
+    "720w": 720.0,
+    "hjt 720w": 720.0,
+}
 
 
-def fetch_backyear_daily(
+def _positive_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
+
+
+def _panel_wattage(panel_type: str | None) -> float:
+    if not panel_type:
+        return 585.0
+    key = panel_type.strip().lower()
+    if key in PANEL_WATTAGE_MAP:
+        return PANEL_WATTAGE_MAP[key]
+    for token in key.replace("-", " ").split():
+        if token.endswith("w"):
+            parsed = _positive_float(token[:-1])
+            if parsed is not None:
+                return parsed
+    return 585.0
+
+
+def fetch_nasa_power_2025_monthly(
     latitude: float,
     longitude: float,
-    year: int = 2025,
-) -> pd.DataFrame:
-    """Fetch daily GHI & T2M from NASA POWER for back-year replay (with offline fallback)."""
+    timeout_s: float = 10.0,
+) -> tuple[dict[str, float], str]:
     url = (
-        "https://power.larc.nasa.gov/api/temporal/daily/point"
-        f"?parameters=ALLSKY_SFC_SW_DWN,T2M&community=RE"
-        f"&longitude={longitude}&latitude={latitude}"
-        f"&start={year}0101&end={year}1231&format=JSON"
+        "https://power.larc.nasa.gov/api/temporal/climatology/point"
+        f"?parameters=ALLSKY_SFC_SW_DWN&community=RE&longitude={longitude}&latitude={latitude}&format=JSON"
     )
+    days_in_month = {
+        "JAN": 31, "FEB": 28, "MAR": 31, "APR": 30, "MAY": 31, "JUN": 30,
+        "JUL": 31, "AUG": 31, "SEP": 30, "OCT": 31, "NOV": 30, "DEC": 31,
+    }
     try:
-        resp = requests.get(url, timeout=12)
-        resp.raise_for_status()
-        params = resp.json()["properties"]["parameter"]
-        ghi = params["ALLSKY_SFC_SW_DWN"]
-        t2m = params["T2M"]
-        rows = [
-            {"date": pd.to_datetime(k), "ghi": float(v), "t2m": float(t2m.get(k, 25.0))}
-            for k, v in ghi.items()
-            if float(v) >= 0
-        ]
-        df = pd.DataFrame(rows).sort_values("date")
-        if not df.empty:
-            df["source"] = f"NASA_POWER_{year}"
-            return df
-    except Exception:
-        pass
-
-    dates = pd.date_range(f"{year}-01-01", f"{year}-12-31", freq="D")
-    lat_scale = max(0.75, min(1.15, 1.0 - abs(abs(latitude) - 30.0) * 0.008))
-    doy = dates.dayofyear.to_numpy()
-    ghi = (5.2 + 1.6 * np.sin(2 * np.pi * (doy - 80) / 365.25)) * lat_scale
-    t2m = 24.0 + 10.0 * np.sin(2 * np.pi * (doy - 105) / 365.25)
-    return pd.DataFrame({"date": dates, "ghi": ghi, "t2m": t2m, "source": "OFFLINE_FALLBACK"})
+        with urlopen(url, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        param = (
+            payload.get("properties", {})
+            .get("parameter", {})
+            .get("ALLSKY_SFC_SW_DWN", {})
+        )
+        monthly_kwh: dict[str, float] = {}
+        for m in MONTH_KEYS:
+            val = _positive_float(param.get(m))
+            if val is None:
+                raise ValueError(f"Missing NASA POWER value for {m}")
+            monthly_kwh[m] = round(val * days_in_month[m], 2)
+        return monthly_kwh, "nasa_power_api"
+    except (URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError):
+        return dict(DEFAULT_MONTHLY_GHI_KWH_M2), "fallback_climatology"
 
 
 def predict_generation(
     latitude: float,
     longitude: float,
     capacity_kw: float,
-    panel_type: str = "N-Type TOPCon",
+    panel_type: str = "N-Type 585W",
     system_type: str = "Hybrid",
     *,
-    back_year: int = 2025,
-    shading_factor: float = 1.0,
-    monthly_bill_kwh: float = 600.0,
     tariff_import_pkr: float = 58.0,
-    tariff_export_pkr: float = 20.0,
-) -> dict:
-    """Back-year historical solar generation & savings estimate."""
-    spec = PANEL_SPECS.get(panel_type, PANEL_SPECS["N-Type TOPCon"])
-    df = fetch_backyear_daily(float(latitude), float(longitude), year=int(back_year))
+    tariff_export_pkr: float = 22.0,
+    self_consumption_ratio: float = 0.65,
+) -> dict[str, Any]:
+    """Match teammate's exact predict_generation contract (2025 back-year basis)."""
+    kw = max(0.5, _positive_float(capacity_kw) or 5.0)
+    mode = (system_type or "Hybrid").strip().lower().replace("_", "-").replace(" ", "-")
 
-    temp_derate = np.clip(
-        1.0 + spec["temp_coeff"] * np.maximum(df["t2m"].to_numpy() - 25.0, 0.0),
-        0.82,
-        1.0,
-    )
-    daily_pr = spec["base_pr"] * float(shading_factor) * temp_derate
-    df["kwh"] = float(capacity_kw) * df["ghi"].to_numpy() * daily_pr
+    if mode in {"on-grid", "grid-tied"}:
+        pr = 0.82
+        effective_self_ratio = 0.45
+    elif mode in {"off-grid"}:
+        pr = 0.75
+        effective_self_ratio = 1.0
+    else:
+        pr = 0.80
+        effective_self_ratio = min(1.0, max(0.0, float(self_consumption_ratio)))
 
-    monthly_series = df.groupby(df["date"].dt.strftime("%B"))["kwh"].sum()
-    monthly_generation = {
-        month: round(float(monthly_series.get(month, 0.0)), 1) for month in MONTH_NAMES
-    }
+    monthly_ghi, source = fetch_nasa_power_2025_monthly(latitude, longitude)
 
-    export_rate = 0.0 if system_type == "Isolated" else float(tariff_export_pkr)
-    annual_savings = 0.0
-    for gen_val in monthly_generation.values():
-        self_kwh = min(gen_val, float(monthly_bill_kwh))
-        export_kwh = 0.0 if system_type == "Isolated" else max(gen_val - self_kwh, 0.0)
-        annual_savings += (self_kwh * float(tariff_import_pkr)) + (export_kwh * export_rate)
+    monthly_generation: dict[str, float] = {}
+    annual_generation_kwh = 0.0
+    estimated_annual_savings = 0.0
+
+    for m in MONTH_KEYS:
+        gen_kwh = monthly_ghi[m] * kw * pr
+        used_kwh = gen_kwh * effective_self_ratio
+        exported_kwh = gen_kwh - used_kwh
+        savings_pkr = (used_kwh * tariff_import_pkr) + (exported_kwh * tariff_export_pkr)
+
+        monthly_generation[m] = round(gen_kwh, 2)
+        annual_generation_kwh += gen_kwh
+        estimated_annual_savings += savings_pkr
+
+    panel_w = _panel_wattage(panel_type)
+    recommended_panel_count = max(1, math.ceil((kw * 1000.0) / panel_w))
 
     return {
-        "back_year": int(back_year),
-        "data_source": str(df["source"].iloc[0]),
+        "annual_generation_kwh": round(annual_generation_kwh, 2),
         "monthly_generation": monthly_generation,
-        "annual_generation_kwh": round(sum(monthly_generation.values()), 1),
-        "annual_savings": round(annual_savings, 0),
+        "estimated_annual_savings": round(estimated_annual_savings, 2),
+        "performance_ratio": pr,
+        # Extra helpful metadata (safe for dict consumers)
+        "panel_type": panel_type,
+        "system_type": system_type,
+        "recommended_panel_count": recommended_panel_count,
+        "reference_year": 2025,
+        "source": source,
     }
-
-
-if __name__ == "__main__":
-    # Dummy input (Akora Khattak, 10 kW dummy capacity, 2025 back-year)
-    result = predict_generation(
-        latitude=34.0033,
-        longitude=72.1266,
-        capacity_kw=10.0,
-        panel_type="N-Type TOPCon",
-        system_type="Hybrid",
-        back_year=2025,
-        shading_factor=0.95,
-        monthly_bill_kwh=600.0,
-        tariff_import_pkr=58.0,
-        tariff_export_pkr=20.0,
-    )
-    print(json.dumps(result, indent=2))
